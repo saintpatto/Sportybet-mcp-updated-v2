@@ -1,4 +1,3 @@
-import { fixPicks } from "./pickPostProcessor.js";
 import { TeamMatchupStats } from "./stats.js";
 
 export type MarketCategory =
@@ -208,7 +207,8 @@ export function sanitizeMarkets(markets: ExtractedMarket[]): {
       : m.selection.includes("Under")
       ? "UNDER"
       : "SPREAD";
-    const key = `${m.eventId}:${m.marketType}:${m.period}:${sidePrefix}:${direction}`;
+    const kind = m.selection.includes("3-way") ? "3W" : "2W";
+    const key = `${m.eventId}:${m.marketType}:${m.period}:${kind}:${sidePrefix}:${direction}`;
     const arr = grouped.get(key) ?? [];
     arr.push(m);
     grouped.set(key, arr);
@@ -259,8 +259,8 @@ export function scoreMarketWithStats(
 
   let pillarsAvailable = 0;
   let formRate: number | undefined;
-  const backsHome = m.selection.startsWith("Home (") || m.selection === "DC 1X" || m.selection.startsWith("Home Spread");
-  const backsAway = m.selection.startsWith("Away (") || m.selection === "DC X2";
+  const backsHome = m.selection.startsWith("Home (") || m.selection === "DC 1X" || (m.selection.startsWith("Home Spread") && (m.line ?? -1) >= 0);
+  const backsAway = m.selection.startsWith("Away (") || m.selection === "DC X2" || (m.selection.startsWith("Away Spread") && (m.line ?? -1) >= 0);
   if (externalStats.l10Form !== undefined && m.period === "FT") {
     if (backsHome) formRate = externalStats.l10Form;
     else if (backsAway) formRate = 1 - externalStats.l10Form;
@@ -270,6 +270,8 @@ export function scoreMarketWithStats(
     const pct = m.line === 1.5 ? nativeSplits.combO15Pct : m.line === 2.5 ? nativeSplits.combO25Pct : undefined;
     if (typeof pct === "number") formRate = pct / 100;
   }
+  const goalsUnder = m.sport === "football" && m.period === "FT" && m.marketType === "total" && m.selection.startsWith("Under");
+  if (goalsUnder && m.line === 2.5 && typeof nativeSplits?.combO25Pct === "number") formRate = 1 - nativeSplits.combO25Pct / 100;
   if (formRate !== undefined) pillarsAvailable++;
   const h2hEdge: number | undefined = typeof nativeSplits?.h2hEdge === 'number' ? nativeSplits.h2hEdge : externalStats.h2hEdge;
   if (h2hEdge !== undefined) pillarsAvailable++;
@@ -281,9 +283,9 @@ export function scoreMarketWithStats(
   if (paceVal !== undefined) pillarsAvailable++;
   const homeRest = nativeSplits?.homeRestDays ?? externalStats.homeRestDays;
   const awayRest = nativeSplits?.awayRestDays ?? externalStats.awayRestDays;
-  if (homeRest !== undefined) pillarsAvailable++;
 
-  const completeness = Number((pillarsAvailable / 5).toFixed(2));
+  // Three pillars the scanner can really fetch: form, H2H, scoring tempo.
+  const completeness = Number((pillarsAvailable / 3).toFixed(2));
   let score = noVigProb * 62;
 
   if (formRate !== undefined) {
@@ -314,9 +316,9 @@ export function scoreMarketWithStats(
     reasons.push(`Injuries: ${externalStats.injuries.join(", ")}`);
   }
 
-  if (h2hEdge !== undefined) {
+  if (h2hEdge !== undefined && (backsHome || backsAway)) {
     const isAwayPick = m.selection.startsWith("Away");
-    const alignedH2h = isAwayPick ? -h2hEdge : h2hEdge;
+    const alignedH2h = isAwayPick || backsAway ? -h2hEdge : h2hEdge;
     if (alignedH2h >= 0.4) {
       score += 8;
       reasons.push(`H2H edge: ${(nativeSplits?.h2hSummary ?? externalStats.h2hSummary) ?? `${Math.round(alignedH2h * 100)}%`}`);
@@ -353,7 +355,8 @@ export function scoreMarketWithStats(
   }
 
   const badgeStr = extraBadges.filter(Boolean).join(" ");
-  const bankerTag = completeness >= 0.7 ? "[BANKER-ELIGIBLE] " : "";
+  const isBanker = completeness === 1 && (formRate ?? 0) >= 0.72 && noVigProb >= 0.75;
+  const bankerTag = isBanker ? "[BANKER-ELIGIBLE] " : "";
   const formattedLine =
     `[${tier} | Score:${compositeScore} | NoVig:${(noVigProb * 100).toFixed(0)}% | Data:${Math.round(completeness * 100)}%] ` +
     `${bankerTag}${badgeStr ? badgeStr + " " : ""}[${m.sport.toUpperCase()} | ${m.league}] ` +
@@ -380,14 +383,11 @@ export function applyQuotasSortAndPage(
   const compare = (a: RankedSlatePick, b: RankedSlatePick) =>
     sortBy === "kickoff" ? a.kickoffMs - b.kickoffMs || b.compositeScore - a.compositeScore : b.compositeScore - a.compositeScore;
 
-  // At most 2 lines per match up front; the rest move to later pages.
-  const perEvent: Record<string, number> = {};
-  const primary: RankedSlatePick[] = [];
-  const extra: RankedSlatePick[] = [];
-  for (const p of [...picks].sort((a, b) => b.compositeScore - a.compositeScore)) {
-    perEvent[p.eventId] = (perEvent[p.eventId] ?? 0) + 1;
-    (perEvent[p.eventId] <= 2 ? primary : extra).push(p);
-  }
+  // One line per match: the highest-scoring one.
+  const seen = new Set<string>();
+  const primary = [...picks]
+    .sort((a, b) => b.compositeScore - a.compositeScore)
+    .filter((p) => !seen.has(p.eventId) && !!seen.add(p.eventId));
 
   // Take turns between requested sports so one sport cannot fill a page.
   const queues = Array.from(new Set(requestedSports)).map((sp) => primary.filter((p) => p.sport === sp).sort(compare));
@@ -396,9 +396,8 @@ export function applyQuotasSortAndPage(
     for (const q of queues) if (i < q.length) mixed.push(q[i]);
   }
 
-  const combined = fixPicks([...mixed, ...extra.sort(compare)], { limit: 500, perEvent: 1 });
   return {
-    totalMatched: combined.length,
-    items: combined.slice(offset, offset + limit).sort(compare),
+    totalMatched: mixed.length,
+    items: mixed.slice(offset, offset + limit).sort(compare),
   };
 }
